@@ -1,0 +1,29 @@
+name: player_kit
+description: "Thin native video player surface for Android (ExoPlayer/Media3), iOS (AVPlayer) and OHOS (AVPlayer). No UI, no FFmpeg."
+version: 1.0.0
+publish_to: none
+repository: https://github.com/Wgga/player_kit
+
+environment:
+  sdk: ^3.11.5
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.example.player_kit
+        pluginClass: PlayerKitPlugin
+      ohos:
+        pluginClass: PlayerKitPlugin
+      ios:
+        pluginClass: PlayerKitPlugin

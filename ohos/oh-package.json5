@@ -1,0 +1,9 @@
+{
+  "name": "player_kit",
+  "version": "1.0.0",
+  "description": "Thin native video player surface for Flutter.",
+  "main": "index.ets",
+  "author": "Wgga",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

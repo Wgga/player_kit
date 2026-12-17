@@ -1,0 +1,10 @@
+{
+  "module": {
+    "name": "player_kit",
+    "type": "har",
+    "deviceTypes": [
+      "default",
+      "tablet"
+    ]
+  }
+}
