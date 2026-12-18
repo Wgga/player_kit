@@ -9,14 +9,17 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
   private let registry: FlutterTextureRegistry
   private let eventChannel: FlutterEventChannel
   private let player: AVPlayer
-  private let item: AVPlayerItem
-  private let output: AVPlayerItemVideoOutput
+  private let url: URL
+  private let headers: [String: String]?
+  private var item: AVPlayerItem
+  private var output: AVPlayerItemVideoOutput
 
   private var eventSink: FlutterEventSink?
   private var pendingEvents: [[String: Any]] = []
   private var displayLink: CADisplayLink?
   private var timeObserver: Any?
-  private var observances: [NSKeyValueObservation] = []
+  private var playerObservances: [NSKeyValueObservation] = []
+  private var itemObservances: [NSKeyValueObservation] = []
   private var endObserver: NSObjectProtocol?
   private var isLooping: Bool
   private var desiredRate: Float
@@ -28,6 +31,15 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
   private var renderSize: CGSize?
   private var compositionApplied = false
   private var compositionLoadRequested = false
+  private var playIntent = false
+  private var lastPositionMs: Int64 = 0
+  private var isRetrying = false
+  private var gaveUp = false
+  private var retryAttempt = 0
+  private var retryTimer: Timer?
+  private var retryTimeoutTimer: Timer?
+  private var pendingSeekMs: Int64?
+  private let retryTimeout: CFTimeInterval = 10.0
 
   init(
     playerId: Int64,
@@ -42,6 +54,8 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
   ) {
     self.playerId = playerId
     self.registry = registry
+    self.url = url
+    self.headers = headers
     var options: [String: Any] = [:]
     if let headers = headers, !headers.isEmpty {
       options["AVURLAssetHTTPHeaderFieldsKey"] = headers
@@ -153,6 +167,14 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
 
   func play() {
     guard !disposed else { return }
+    playIntent = true
+    if gaveUp {
+      gaveUp = false
+      isRetrying = false
+      retryAttempt = 0
+      scheduleRetry()
+      return
+    }
     player.play()
     if desiredRate != 1 {
       player.rate = desiredRate
@@ -161,11 +183,13 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
 
   func pause() {
     guard !disposed else { return }
+    playIntent = false
     player.pause()
   }
 
   func seek(toMilliseconds milliseconds: Int64) {
     guard !disposed else { return }
+    lastPositionMs = max(milliseconds, 0)
     let time = CMTime(value: CMTimeValue(max(milliseconds, 0)), timescale: 1000)
     player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
   }
@@ -194,18 +218,19 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
   func dispose() {
     guard !disposed else { return }
     disposed = true
+    retryTimer?.invalidate()
+    retryTimer = nil
+    retryTimeoutTimer?.invalidate()
+    retryTimeoutTimer = nil
     displayLink?.invalidate()
     displayLink = nil
     if let timeObserver = timeObserver {
       player.removeTimeObserver(timeObserver)
       self.timeObserver = nil
     }
-    observances.forEach { $0.invalidate() }
-    observances.removeAll()
-    if let endObserver = endObserver {
-      NotificationCenter.default.removeObserver(endObserver)
-      self.endObserver = nil
-    }
+    playerObservances.forEach { $0.invalidate() }
+    playerObservances.removeAll()
+    unbindItemObservers()
     player.pause()
     item.remove(output)
     eventChannel.setStreamHandler(nil)
@@ -244,19 +269,23 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
   // MARK: - Observers
 
   private func startObservers() {
-    observances.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
-      self?.onMain { self?.handleStatus(item.status) }
-    })
-    observances.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+    playerObservances.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
       self?.onMain { self?.handleTimeControlStatus(player.timeControlStatus) }
-    })
-    observances.append(item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
-      self?.onMain { self?.emitBufferedRanges(force: false) }
     })
     let interval = CMTime(seconds: 0.25, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
     timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
       self?.handleTick(time)
     }
+    bindItemObservers()
+  }
+
+  private func bindItemObservers() {
+    itemObservances.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
+      self?.onMain { self?.handleStatus(item.status, failedItem: item) }
+    })
+    itemObservances.append(item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+      self?.onMain { self?.emitBufferedRanges(force: false) }
+    })
     endObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemDidPlayToEndTime,
       object: item,
@@ -266,13 +295,29 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
     }
   }
 
-  private func handleStatus(_ status: AVPlayerItem.Status) {
+  private func unbindItemObservers() {
+    itemObservances.forEach { $0.invalidate() }
+    itemObservances.removeAll()
+    if let endObserver = endObserver {
+      NotificationCenter.default.removeObserver(endObserver)
+      self.endObserver = nil
+    }
+  }
+
+  private func handleStatus(_ status: AVPlayerItem.Status, failedItem: AVPlayerItem? = nil) {
     switch status {
     case .readyToPlay:
-      guard !initialized else { return }
+      guard failedItem == nil || failedItem === item else { return }
+      finishRetryIfNeeded()
       initialized = true
       emitInitialized()
     case .failed:
+      guard failedItem == nil || failedItem === item else { return }
+      // 已起播后的网络错误可恢复：换新 AVPlayerItem 重新加载，避免 failed 态永久失效。
+      if initialized && isNetworkError(item.error) {
+        scheduleRetry()
+        return
+      }
       let error = item.error as NSError?
       let detail = error.map { "\($0.domain) \($0.code): \($0.localizedDescription)" }
       emit([
@@ -294,7 +339,9 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
       emit(["type": "buffering", "value": true])
     case .paused:
       emit(["type": "isPlaying", "value": false])
-      emit(["type": "buffering", "value": false])
+      if !isRetrying {
+        emit(["type": "buffering", "value": false])
+      }
     default:
       break
     }
@@ -302,9 +349,12 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
 
   private func handleTick(_ time: CMTime) {
     guard !disposed else { return }
+    if isRetrying || gaveUp { return }
     let seconds = CMTimeGetSeconds(time)
     if seconds.isFinite {
-      emit(["type": "position", "positionMs": Int64(max(seconds, 0) * 1000)])
+      let positionMs = Int64(max(seconds, 0) * 1000)
+      lastPositionMs = positionMs
+      emit(["type": "position", "positionMs": positionMs])
     }
     tick += 1
     if tick % 2 == 0 {
@@ -321,6 +371,7 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
       }
       return
     }
+    playIntent = false
     // actionAtItemEnd = .none 时播放结束后 rate 仍为 1，currentTime 会越过 duration
     player.pause()
     let end = item.duration
@@ -331,21 +382,133 @@ final class PlayerKitPlayer: NSObject, FlutterTexture, FlutterStreamHandler {
     emit(["type": "isPlaying", "value": false])
   }
 
+  private func scheduleRetry() {
+    guard !disposed else { return }
+    if !isRetrying {
+      isRetrying = true
+      gaveUp = false
+      retryAttempt = 0
+      retryTimeoutTimer?.invalidate()
+      retryTimeoutTimer = Timer.scheduledTimer(withTimeInterval: retryTimeout, repeats: false) { [weak self] _ in
+        self?.onMain { self?.giveUpRetry() }
+      }
+    }
+    retryAttempt += 1
+    let delay = min(Double(retryAttempt), 3.0)
+    retryTimer?.invalidate()
+    retryTimer = nil
+    emit(["type": "isPlaying", "value": false])
+    emit(["type": "buffering", "value": true])
+    retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+      self?.onMain { self?.retryLoad() }
+    }
+  }
+
+  private func giveUpRetry() {
+    guard !disposed, isRetrying else { return }
+    retryTimer?.invalidate()
+    retryTimer = nil
+    retryTimeoutTimer?.invalidate()
+    retryTimeoutTimer = nil
+    isRetrying = false
+    gaveUp = true
+    retryAttempt = 0
+    unbindItemObservers()
+    item.remove(output)
+    player.pause()
+    player.replaceCurrentItem(with: nil)
+    emit(["type": "isPlaying", "value": false])
+    emit(["type": "buffering", "value": false])
+    emit(["type": "error", "code": "network", "message": "network retry timeout"])
+  }
+
+  private func retryLoad() {
+    guard !disposed, isRetrying, !gaveUp else { return }
+    retryTimer = nil
+    let currentSeconds = CMTimeGetSeconds(player.currentTime())
+    let positionMs = currentSeconds.isFinite && currentSeconds >= 0
+      ? Int64(currentSeconds * 1000)
+      : lastPositionMs
+    let resumeMs = max(positionMs, 0) > 0 ? max(positionMs, 0) : lastPositionMs
+    pendingSeekMs = resumeMs
+
+    unbindItemObservers()
+    item.remove(output)
+    var options: [String: Any] = [:]
+    if let headers = headers, !headers.isEmpty {
+      options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+    }
+    let asset = AVURLAsset(url: url, options: options)
+    let newItem = AVPlayerItem(asset: asset)
+    let newOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+      kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_32BGRA)
+    ])
+    item = newItem
+    output = newOutput
+    item.add(output)
+    applyPreferredBuffer(rate: desiredRate)
+    compositionApplied = false
+    compositionLoadRequested = false
+    renderSize = nil
+    bindItemObservers()
+    applyVideoComposition()
+    player.replaceCurrentItem(with: item)
+  }
+
+  private func finishRetryIfNeeded() {
+    guard isRetrying || retryTimer != nil else { return }
+    retryTimer?.invalidate()
+    retryTimer = nil
+    retryTimeoutTimer?.invalidate()
+    retryTimeoutTimer = nil
+    isRetrying = false
+    gaveUp = false
+    retryAttempt = 0
+    if let seekMs = pendingSeekMs {
+      pendingSeekMs = nil
+      let target = CMTime(value: CMTimeValue(max(seekMs, 0)), timescale: 1000)
+      player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    if playIntent {
+      player.play()
+      if desiredRate != 1 {
+        player.rate = desiredRate
+      }
+    } else {
+      emit(["type": "isPlaying", "value": false])
+      emit(["type": "buffering", "value": false])
+    }
+  }
+
+  private func isNetworkError(_ error: Error?) -> Bool {
+    guard let nsError = error as NSError? else { return false }
+    if nsError.domain == NSURLErrorDomain {
+      return true
+    }
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+      return isNetworkError(underlying)
+    }
+    return false
+  }
+
   private func emitInitialized() {
+    guard item.status == .readyToPlay else { return }
     let duration = item.duration
     let seconds = CMTimeGetSeconds(duration)
-    let durationMs = seconds.isFinite ? Int64(max(seconds, 0) * 1000) : 0
     let size = renderSize ?? item.presentationSize
     let width = size.width.isFinite ? Int(size.width) : 0
     let height = size.height.isFinite ? Int(size.height) : 0
-    emit([
+    var event: [String: Any] = [
       "type": "initialized",
       "width": width,
       "height": height,
       // 旋转已通过 videoComposition 烘焙进像素
       "rotation": 0,
-      "durationMs": durationMs,
-    ])
+    ]
+    if seconds.isFinite && seconds >= 0 {
+      event["durationMs"] = Int64(seconds * 1000)
+    }
+    emit(event)
   }
 
   private func emitBufferedRanges(force: Bool) {

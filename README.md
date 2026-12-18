@@ -69,6 +69,7 @@ await controller.dispose(); // 幂等
 ```
 
 - `initialize()` 默认 15s 超时；超时会释放原生 player，写入 `errorDescription`，并以 `PlatformException(code: initialization_timeout)` 结束。
+- 已起播后的网络错误会自动重试：按 1s / 2s / 3s 退避，10s 内恢复；期间 `isBuffering=true`、`isPlaying=false`，重试成功会保留原播放位置并清空 `errorDescription`，最终超时上报 `network retry timeout`。
 - `seekTo()` 后 2s 内会丢弃偏差超过 400ms 的旧 `position` 事件，避免松手时进度条先回跳。
 - 初始化完成前的 `play/pause/seek/setSpeed/...` 会先排队，`initialized` 后按序补发。
 
@@ -121,7 +122,7 @@ final asset = PlayerKitController.asset('1.mp4');
 | `isPlaying` | 是否正在播放 |
 | `isBuffering` | 是否处于缓冲中 |
 | `isCompleted` | 是否播放完成 |
-| `errorDescription` | 最近一次错误描述，成功后仍保留 |
+| `errorDescription` | 最近一次错误描述；恢复播放/缓冲后清空，初始化超时与最终失败时保留 |
 
 ### 事件
 

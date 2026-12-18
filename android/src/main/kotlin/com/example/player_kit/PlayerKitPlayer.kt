@@ -55,6 +55,15 @@ internal class PlayerKitPlayer(
     private var prepared = false
     private var disposed = false
     private var tick = 0
+    private var playIntent = false
+    private var retrying = false
+    private var gaveUp = false
+    private var retryAttempt = 0
+    private var retryPositionMs = 0L
+    private var lastPositionMs = 0L
+
+    private val retryRunnable = Runnable { retryLoad() }
+    private val retryTimeoutRunnable = Runnable { if (retrying) giveUpRetry() }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -151,19 +160,36 @@ internal class PlayerKitPlayer(
 
     fun play() {
         if (!disposed) {
+            playIntent = true
+            if (gaveUp) {
+                gaveUp = false
+                retrying = false
+                retryAttempt = 0
+                if (retryPositionMs <= 0) {
+                    retryPositionMs = lastPositionMs
+                }
+                scheduleRetry()
+                return
+            }
             player.play()
         }
     }
 
     fun pause() {
         if (!disposed) {
+            playIntent = false
             player.pause()
         }
     }
 
     fun seekTo(positionMs: Long) {
         if (!disposed) {
-            player.seekTo(positionMs.coerceAtLeast(0L))
+            val target = positionMs.coerceAtLeast(0L)
+            lastPositionMs = target
+            if (retrying || gaveUp) {
+                retryPositionMs = target
+            }
+            player.seekTo(target)
         }
     }
 
@@ -224,12 +250,22 @@ internal class PlayerKitPlayer(
         when (playbackState) {
             Player.STATE_BUFFERING -> send(mapOf("type" to "buffering", "value" to true))
             Player.STATE_READY -> {
+                val wasRetrying = retrying
+                if (retrying) {
+                    retrying = false
+                    gaveUp = false
+                    retryAttempt = 0
+                    retryPositionMs = 0L
+                    mainHandler.removeCallbacks(retryRunnable)
+                    mainHandler.removeCallbacks(retryTimeoutRunnable)
+                }
                 send(mapOf("type" to "buffering", "value" to false))
-                if (!initialized && player.duration > 0) {
+                if (player.duration > 0 && (!initialized || wasRetrying)) {
                     sendInitialized()
                 }
             }
             Player.STATE_ENDED -> {
+                playIntent = false
                 send(mapOf("type" to "completed"))
                 send(mapOf("type" to "isPlaying", "value" to false))
             }
@@ -249,18 +285,28 @@ internal class PlayerKitPlayer(
             output.setSize(videoSize.width, videoSize.height)
         }
         if (initialized && videoSize.width > 0 && videoSize.height > 0) {
-            send(
-                mapOf(
-                    "type" to "initialized",
-                    "width" to videoSize.width,
-                    "height" to videoSize.height,
-                    "rotation" to videoSize.unappliedRotationDegrees,
-                ),
+            val event = mutableMapOf<String, Any>(
+                "type" to "initialized",
+                "width" to videoSize.width,
+                "height" to videoSize.height,
+                "rotation" to videoSize.unappliedRotationDegrees,
             )
+            val duration = player.duration
+            if (duration != C.TIME_UNSET && duration > 0) {
+                event["durationMs"] = duration
+            }
+            send(event)
         }
     }
 
     override fun onPlayerError(error: PlaybackException) {
+        // 已起播后的网络错误可恢复：Resume 后原地重新 prepare，避免停在 IDLE 永久失效。
+        if (initialized && isNetworkError(error)) {
+            val current = player.currentPosition.coerceAtLeast(0L)
+            retryPositionMs = if (current > 0) current else lastPositionMs
+            scheduleRetry()
+            return
+        }
         send(
             mapOf(
                 "type" to "error",
@@ -268,6 +314,64 @@ internal class PlayerKitPlayer(
                 "message" to (error.message ?: error.errorCodeName),
             ),
         )
+    }
+
+    private fun scheduleRetry() {
+        if (disposed) {
+            return
+        }
+        if (!retrying) {
+            retrying = true
+            gaveUp = false
+            retryAttempt = 0
+            mainHandler.removeCallbacks(retryTimeoutRunnable)
+            mainHandler.postDelayed(retryTimeoutRunnable, RETRY_TIMEOUT_MS)
+        }
+        retryAttempt++
+        val delayMs = minOf(retryAttempt.toLong() * RETRY_BASE_DELAY_MS, RETRY_MAX_DELAY_MS)
+        mainHandler.removeCallbacks(retryRunnable)
+        send(mapOf("type" to "isPlaying", "value" to false))
+        send(mapOf("type" to "buffering", "value" to true))
+        mainHandler.postDelayed(retryRunnable, delayMs)
+    }
+
+    private fun giveUpRetry() {
+        if (disposed) {
+            return
+        }
+        retrying = false
+        gaveUp = true
+        retryAttempt = 0
+        mainHandler.removeCallbacks(retryRunnable)
+        mainHandler.removeCallbacks(retryTimeoutRunnable)
+        try {
+            if (player.playbackState != Player.STATE_IDLE) {
+                player.stop()
+            }
+        } catch (error: Exception) {
+            // 已释放或状态不允许时忽略，后续仍按失败态上报。
+        }
+        send(mapOf("type" to "isPlaying", "value" to false))
+        send(mapOf("type" to "buffering", "value" to false))
+        send(mapOf("type" to "error", "code" to "network", "message" to "network retry timeout"))
+    }
+
+    private fun retryLoad() {
+        if (disposed || gaveUp || !retrying) {
+            return
+        }
+        if (player.playbackState != Player.STATE_IDLE) {
+            return
+        }
+        try {
+            player.prepare()
+            if (retryPositionMs > 0) {
+                player.seekTo(retryPositionMs)
+            }
+            player.playWhenReady = playIntent
+        } catch (error: Exception) {
+            scheduleRetry()
+        }
     }
 
     private fun sendInitialized() {
@@ -292,7 +396,9 @@ internal class PlayerKitPlayer(
         if (player.playbackState == Player.STATE_IDLE) {
             return
         }
-        send(mapOf("type" to "position", "positionMs" to player.currentPosition.coerceAtLeast(0L)))
+        val position = player.currentPosition.coerceAtLeast(0L)
+        lastPositionMs = position
+        send(mapOf("type" to "position", "positionMs" to position))
     }
 
     private fun sendBuffered() {
@@ -472,5 +578,8 @@ internal class PlayerKitPlayer(
         const val EVENT_CHANNEL_PREFIX = "player_kit/events/"
         const val POSITION_INTERVAL_MS = 250L
         const val MAX_PENDING_EVENTS = 50
+        const val RETRY_BASE_DELAY_MS = 1000L
+        const val RETRY_MAX_DELAY_MS = 3000L
+        const val RETRY_TIMEOUT_MS = 10000L
     }
 }

@@ -64,6 +64,7 @@ class PlayerKitValue {
     bool? isBuffering,
     bool? isCompleted,
     String? errorDescription,
+    bool clearError = false,
   }) {
     return PlayerKitValue(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -75,7 +76,9 @@ class PlayerKitValue {
       isPlaying: isPlaying ?? this.isPlaying,
       isBuffering: isBuffering ?? this.isBuffering,
       isCompleted: isCompleted ?? this.isCompleted,
-      errorDescription: errorDescription ?? this.errorDescription,
+      errorDescription: clearError
+          ? null
+          : (errorDescription ?? this.errorDescription),
     );
   }
 

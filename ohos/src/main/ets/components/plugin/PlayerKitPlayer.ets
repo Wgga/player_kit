@@ -19,6 +19,7 @@ const BUFFER_POLL_MS: number = 500;
 const POSITION_FALLBACK_MS: number = 1000;
 const MAX_PENDING_EVENTS: number = 50;
 const MIN_BUFFER_MB: number = 20;
+const RETRY_TIMEOUT_MS: number = 10000;
 
 export default class PlayerKitPlayer implements StreamHandler {
   readonly textureId: number;
@@ -49,6 +50,14 @@ export default class PlayerKitPlayer implements StreamHandler {
   private lastPositionAt: number = 0;
   private resumeAfterInterrupt: boolean = false;
   private timerId: number = -1;
+  private playIntent: boolean = false;
+  private lastPositionMs: number = 0;
+  private retrying: boolean = false;
+  private gaveUp: boolean = false;
+  private retryAttempt: number = 0;
+  private retryPositionMs: number = 0;
+  private retryTimerId: number = -1;
+  private retryTimeoutTimerId: number = -1;
 
   constructor(
     playerId: number,
@@ -96,6 +105,13 @@ export default class PlayerKitPlayer implements StreamHandler {
     if (this.disposed) {
       return;
     }
+    await this.applySource(avPlayer);
+    if (this.disposed) {
+      return;
+    }
+  }
+
+  private async applySource(avPlayer: media.AVPlayer): Promise<void> {
     let playUrl: string = this.url;
     if (this.source == 'network') {
       playUrl = PlayerKitCacheServer.getInstance().proxyUrl(this.url, this.headers);
@@ -104,9 +120,6 @@ export default class PlayerKitPlayer implements StreamHandler {
       this.openFileSource(avPlayer);
     } else if (this.source == 'asset') {
       await this.openAssetSource(avPlayer);
-      if (this.disposed) {
-        return;
-      }
     } else if (Object.keys(this.headers).length > 0) {
       const source: media.MediaSource = media.createMediaSourceWithUrl(playUrl, this.headers);
       await avPlayer.setMediaSource(source);
@@ -172,6 +185,17 @@ export default class PlayerKitPlayer implements StreamHandler {
   }
 
   play(): void {
+    this.playIntent = true;
+    if (this.gaveUp) {
+      this.gaveUp = false;
+      this.retrying = false;
+      this.retryAttempt = 0;
+      if (this.retryPositionMs <= 0) {
+        this.retryPositionMs = this.lastPositionMs;
+      }
+      this.scheduleRetry();
+      return;
+    }
     const avPlayer = this.avPlayer;
     if (avPlayer == null || !this.canControl()) {
       return;
@@ -182,6 +206,7 @@ export default class PlayerKitPlayer implements StreamHandler {
   }
 
   pause(): void {
+    this.playIntent = false;
     const avPlayer = this.avPlayer;
     if (avPlayer == null || !this.canControl()) {
       return;
@@ -206,11 +231,15 @@ export default class PlayerKitPlayer implements StreamHandler {
   }
 
   seekTo(positionMs: number): void {
+    const target: number = positionMs < 0 ? 0 : positionMs;
+    this.lastPositionMs = target;
+    if (this.retrying || this.gaveUp) {
+      this.retryPositionMs = target;
+    }
     const avPlayer = this.avPlayer;
     if (avPlayer == null || !this.canControl()) {
       return;
     }
-    const target: number = positionMs < 0 ? 0 : positionMs;
     this.bufferedEndMs = target;
     avPlayer.seek(target, media.SeekMode.SEEK_CLOSEST);
     this.send({
@@ -265,6 +294,14 @@ export default class PlayerKitPlayer implements StreamHandler {
       clearInterval(this.timerId);
       this.timerId = -1;
     }
+    if (this.retryTimerId >= 0) {
+      clearTimeout(this.retryTimerId);
+      this.retryTimerId = -1;
+    }
+    if (this.retryTimeoutTimerId >= 0) {
+      clearTimeout(this.retryTimeoutTimerId);
+      this.retryTimeoutTimerId = -1;
+    }
     const avPlayer = this.avPlayer;
     this.avPlayer = null;
     this.eventSink = null;
@@ -305,9 +342,11 @@ export default class PlayerKitPlayer implements StreamHandler {
     });
     avPlayer.on('timeUpdate', (time: number) => {
       this.lastPositionAt = Date.now();
+      const position: number = time > 0 ? time : 0;
+      this.lastPositionMs = position;
       this.send({
         type: 'position',
-        positionMs: time > 0 ? time : 0
+        positionMs: position
       });
     });
     avPlayer.on('bufferingUpdate', (infoType: media.BufferingInfoType, value: number) => {
@@ -322,15 +361,120 @@ export default class PlayerKitPlayer implements StreamHandler {
       }
     });
     avPlayer.on('error', (error: BusinessError) => {
-      this.notifyError('playback', error.code + ': ' + error.message);
       if (this.disposed) {
         return;
+      }
+      const message: string = error.code + ': ' + error.message;
+      if (this.initialized && this.source === 'network') {
+        let current: number = 0;
+        try {
+          current = avPlayer.currentTime > 0 ? avPlayer.currentTime : 0;
+        } catch (err) {
+          Log.e(TAG, 'read position failed: ' + JSON.stringify(err));
+          current = 0;
+        }
+        this.retryPositionMs = current > 0 ? current : this.lastPositionMs;
+        this.scheduleRetry();
+      } else {
+        this.notifyError('playback', message);
       }
       avPlayer.reset().catch((err: BusinessError) => {
         Log.e(TAG, 'reset failed: ' + err.message);
       });
     });
     this.startBufferTimer();
+  }
+
+  private scheduleRetry(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (!this.retrying) {
+      this.retrying = true;
+      this.gaveUp = false;
+      this.retryAttempt = 0;
+      if (this.retryTimeoutTimerId >= 0) {
+        clearTimeout(this.retryTimeoutTimerId);
+        this.retryTimeoutTimerId = -1;
+      }
+      this.retryTimeoutTimerId = setTimeout(() => {
+        this.retryTimeoutTimerId = -1;
+        this.giveUpRetry();
+      }, RETRY_TIMEOUT_MS);
+    }
+    this.retryAttempt++;
+    if (this.retryTimerId >= 0) {
+      clearTimeout(this.retryTimerId);
+      this.retryTimerId = -1;
+    }
+    const delay: number = Math.min(this.retryAttempt * 1000, 3000);
+    this.send({
+      type: 'isPlaying',
+      value: false
+    });
+    this.send({
+      type: 'buffering',
+      value: true
+    });
+    this.retryTimerId = setTimeout(() => {
+      this.retryTimerId = -1;
+      this.retryLoad();
+    }, delay);
+  }
+
+  private giveUpRetry(): void {
+    if (this.disposed || !this.retrying) {
+      return;
+    }
+    if (this.retryTimerId >= 0) {
+      clearTimeout(this.retryTimerId);
+      this.retryTimerId = -1;
+    }
+    if (this.retryTimeoutTimerId >= 0) {
+      clearTimeout(this.retryTimeoutTimerId);
+      this.retryTimeoutTimerId = -1;
+    }
+    this.retrying = false;
+    this.gaveUp = true;
+    this.retryAttempt = 0;
+    const avPlayer = this.avPlayer;
+    if (avPlayer != null && avPlayer.state !== 'idle') {
+      avPlayer.reset().catch((err: BusinessError) => {
+        Log.e(TAG, 'reset after timeout failed: ' + err.message);
+      });
+    }
+    this.send({
+      type: 'isPlaying',
+      value: false
+    });
+    this.send({
+      type: 'buffering',
+      value: false
+    });
+    this.send({
+      type: 'error',
+      code: 'network',
+      message: 'network retry timeout'
+    });
+  }
+
+  private retryLoad(): void {
+    if (this.disposed || this.gaveUp || !this.retrying) {
+      return;
+    }
+    const avPlayer = this.avPlayer;
+    if (avPlayer == null) {
+      return;
+    }
+    if (avPlayer.state !== 'idle') {
+      this.scheduleRetry();
+      return;
+    }
+    this.surfaceAttached = false;
+    this.applySource(avPlayer).catch((error: BusinessError) => {
+      Log.e(TAG, 'retry source failed: ' + error.message);
+      this.scheduleRetry();
+    });
   }
 
   private onStateChange(state: media.AVPlayerState): void {
@@ -345,6 +489,37 @@ export default class PlayerKitPlayer implements StreamHandler {
         this.initialized = true;
         this.applyPlaybackOptions();
         this.emitInitialized();
+        if (this.retrying) {
+          this.retrying = false;
+          this.gaveUp = false;
+          this.retryAttempt = 0;
+          if (this.retryTimeoutTimerId >= 0) {
+            clearTimeout(this.retryTimeoutTimerId);
+            this.retryTimeoutTimerId = -1;
+          }
+          const target: number = this.retryPositionMs;
+          this.retryPositionMs = 0;
+          if (target > 0) {
+            try {
+              this.avPlayer?.seek(target, media.SeekMode.SEEK_CLOSEST);
+            } catch (error) {
+              Log.e(TAG, 'retry seek failed: ' + JSON.stringify(error));
+            }
+          }
+          this.send({
+            type: 'buffering',
+            value: false
+          });
+          if (this.playIntent) {
+            this.play();
+          } else {
+            this.send({
+              type: 'isPlaying',
+              value: false
+            });
+          }
+          break;
+        }
         break;
       case 'playing':
         this.send({
@@ -364,6 +539,9 @@ export default class PlayerKitPlayer implements StreamHandler {
         });
         break;
       case 'completed':
+        if (!this.looping) {
+          this.playIntent = false;
+        }
         this.send({
           type: 'completed'
         });

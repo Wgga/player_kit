@@ -30,6 +30,10 @@
 ### 稳定性
 
 - `initialize()` 默认 15s 超时；超时释放原生 player 并抛 `initialization_timeout`。
+- 已起播后的网络错误三端统一自动重试：1s / 2s / 3s 退避，10s 超时；期间上报 `isBuffering=true` 与 `isPlaying=false`，重试时保留当前位置，成功后重新上报 `initialized` 并恢复播放。
+  - Android / OHOS：重新 `prepare()` 并 seek 回原位；
+  - iOS：替换 `AVPlayerItem`、重建 video output 与 KVO 监听，避免 failed 态永久失效。
+- `PlayerKitValue.copyWith(clearError:)` 在恢复播放或缓冲时清空 `errorDescription`；`initialized` 事件不再用 0 覆盖已知时长。
 - `seekTo()` 后 2s 内丢弃偏差超过 400ms 的旧 `position` 事件。
 - 初始化完成前的控制指令排队，`initialized` 后按序补发。
 - OHOS 修复 `buffered` 落后于播放位置的问题（改用 `CACHED_DURATION`）。

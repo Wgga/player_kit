@@ -302,11 +302,17 @@ class PlayerKitController extends ChangeNotifier {
     }
     switch (event['type']) {
       case 'initialized':
+        final incomingSize = _sizeOf(event);
+        final rawDurationMs = event['durationMs'];
+        final incomingDuration = _durationOf(rawDurationMs);
+        final keepDuration =
+            rawDurationMs is! num ||
+            (incomingDuration == Duration.zero && _value.duration > Duration.zero);
         _value = _value.copyWith(
           isInitialized: true,
-          size: _sizeOf(event),
+          size: incomingSize.isEmpty ? _value.size : incomingSize,
           rotation: _rotationOf(event['rotation']),
-          duration: _durationOf(event['durationMs']),
+          duration: keepDuration ? _value.duration : incomingDuration,
         );
         unawaited(_flushPending());
         _completeInitialization();
@@ -336,9 +342,11 @@ class PlayerKitController extends ChangeNotifier {
           _value = _value.copyWith(buffered: ranges);
         }
       case 'isPlaying':
-        _value = _value.copyWith(isPlaying: event['value'] == true);
+        final playing = event['value'] == true;
+        _value = _value.copyWith(isPlaying: playing, clearError: playing);
       case 'buffering':
-        _value = _value.copyWith(isBuffering: event['value'] == true);
+        final buffering = event['value'] == true;
+        _value = _value.copyWith(isBuffering: buffering, clearError: buffering);
       case 'completed':
         _pendingSeek = null;
         _pendingSeekAt = null;
